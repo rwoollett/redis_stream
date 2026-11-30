@@ -301,19 +301,22 @@ int main(int argc, char **argv)
     {
       // Recovery worker on workq stream - in groupconfig env var
       WorkQStream::Recovery redisRecovery(argv[1]);
-
-      while (!m_worker_shall_stop)
+      while (!m_worker_shall_stop &&
+             !redisRecovery.is_signal_stopped())
       {
-        if (redisRecovery.is_signal_stopped())
-        {
-          m_worker_shall_stop = true;
-          mt_logging::logger().log(
-              {"Recovery Signal to Stopped",
-               mt_logging::LogLevel::Info,
-               true});
-          continue;
-        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
       }
+
+      if (redisRecovery.is_signal_stopped())
+      {
+        m_worker_shall_stop = true;
+
+        mt_logging::logger().log(
+            {"Recovery Signal to Stopped",
+             mt_logging::LogLevel::Info,
+             true});
+      }
+
     }
     else
     {
