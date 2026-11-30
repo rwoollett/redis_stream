@@ -19,7 +19,6 @@ using namespace boost::asio::experimental::awaitable_operators;
 namespace WorkQStream
 {
 
-  static const char *WORKER_GROUP = std::getenv("WORKER_GROUP");
   static const char *WORKER_RECOVER_PENDING = std::getenv("WORKER_RECOVER_PENDING");
   static const char *MTLOG_LOGFILE = std::getenv("MTLOG_LOGFILE");
   static const char *REDIS_HOST = std::getenv("REDIS_HOST");
@@ -40,7 +39,7 @@ namespace WorkQStream
                                      shutdown_timer(m_ioc.get_executor()),
                                      m_worker_id(workerId),
                                      m_group_config(load_group_config()),
-                                     m_valid_streams{}
+                                     m_groups{}
   {
     if (MTLOG_LOGFILE == nullptr ||
         REDIS_HOST == nullptr || REDIS_PORT == nullptr ||
@@ -55,16 +54,26 @@ namespace WorkQStream
         {"Redis Consumer created",
          mt_logging::LogLevel::Info, true});
 
-    for (const auto &s : get_worker_group(m_group_config).streams)
+    for (const auto &g : m_group_config)
     {
-      if (s.empty())
-        throw std::runtime_error("Stream name cannot be empty");
-      if (s.find(' ') != std::string::npos)
-        throw std::runtime_error("Stream name cannot contain spaces: " + s);
+      if (g.first.empty())
+        throw std::runtime_error("Group name cannot be empty");
+      if (g.first.find(' ') != std::string::npos)
+        throw std::runtime_error("Group name cannot contain spaces: " + g.first);
       mt_logging::logger().log(
-          {fmt::format("Valid stream {}", s),
+          {fmt::format("Valid group {}", g.first),
            mt_logging::LogLevel::Info, true});
-      m_valid_streams.insert(s);
+
+      for (const auto &s : g.second.streams)
+      {
+        if (s.empty())
+          throw std::runtime_error("Stream name cannot be empty");
+        if (s.find(' ') != std::string::npos)
+          throw std::runtime_error("Stream name cannot contain spaces: " + s);
+        mt_logging::logger().log(
+            {fmt::format("Valid stream {}", s),
+             mt_logging::LogLevel::Info, true});
+      }
     }
 
     asio::co_spawn(m_ioc.get_executor(), Recovery::co_main(), asio::detached);
@@ -154,18 +163,22 @@ namespace WorkQStream
     // Let TLS handshake finish
     co_await asio::steady_timer(ex, std::chrono::milliseconds(150)).async_wait(asio::use_awaitable);
 
-    for (auto &stream : m_valid_streams)
+    for (const auto &g : m_group_config)
     {
-      mt_logging::logger().log(
-          {fmt::format("run_recovery_mode        [pending] - stream {}", stream),
-           mt_logging::LogLevel::Debug,
-           true});
-      co_await recover_pending_with_conn(stream, conn);
-      mt_logging::logger().log(
-          {fmt::format("run_recovery_mode        [trim]    - stream {}", stream),
-           mt_logging::LogLevel::Debug,
-           true});
-      co_await trim_stream_with_conn(stream, conn);
+      auto group = g.first;
+      for (const auto &stream : g.second.streams)
+      {
+        mt_logging::logger().log(
+            {fmt::format("run_recovery_mode        [pending] - stream {}", stream),
+             mt_logging::LogLevel::Debug,
+             true});
+        co_await recover_pending_with_conn(group, stream, conn);
+        mt_logging::logger().log(
+            {fmt::format("run_recovery_mode        [trim]    - stream {}", stream),
+             mt_logging::LogLevel::Debug,
+             true});
+        co_await trim_stream_with_conn(group, stream, conn);
+      }
     }
     co_return;
   }
@@ -211,7 +224,7 @@ namespace WorkQStream
 
         shutdown_timer.expires_after(std::chrono::seconds(RECOVER_PENDING_DELAY));
         co_await shutdown_timer.async_wait(asio::use_awaitable);
-        //co_await asio::steady_timer(ex, std::chrono::seconds(RECOVER_PENDING_DELAY)).async_wait(asio::use_awaitable);
+        // co_await asio::steady_timer(ex, std::chrono::seconds(RECOVER_PENDING_DELAY)).async_wait(asio::use_awaitable);
       }
     }
     catch (const std::exception &e)
@@ -248,13 +261,14 @@ namespace WorkQStream
     req.push_range("XADD", args);
   }
 
-  asio::awaitable<void> Recovery::xack(std::string_view stream, std::string_view id,
+  asio::awaitable<void> Recovery::xack(std::string_view group,
+                                       std::string_view stream, std::string_view id,
                                        std::shared_ptr<redis::connection> conn)
   {
     redis::request req;
-    req.push("XACK", stream, WORKER_GROUP, id);
+    req.push("XACK", stream, group, id);
     mt_logging::logger().log(
-        {fmt::format("XACK'd work item:     [STREAM {}      ID {}]  WORKER GROUP {}", stream, id, WORKER_GROUP),
+        {fmt::format("XACK'd work item:     [STREAM {}      ID {}]  WORKER GROUP {}", stream, id, group),
          mt_logging::LogLevel::Info,
          true});
 
@@ -270,14 +284,15 @@ namespace WorkQStream
     }
   }
 
-  asio::awaitable<void> Recovery::send_to_dlq(std::string_view stream, std::string_view id,
+  asio::awaitable<void> Recovery::send_to_dlq(std::string_view group,
+                                              std::string_view stream, std::string_view id,
                                               const std::unordered_map<std::string, std::string> &fields,
                                               std::shared_ptr<redis::connection> conn)
   {
     redis::request req;
     push_dlq_xadd(req, std::string(stream) + ".DLQ", id, fields);
     mt_logging::logger().log(
-        {fmt::format("DLQ'd work item:      [STREAM {}      ID {}]  WORKER GROUP {}", std::string(stream) + ".DLQ", id, WORKER_GROUP),
+        {fmt::format("DLQ'd work item:      [STREAM {}      ID {}]  WORKER GROUP {}", std::string(stream) + ".DLQ", id, group),
          mt_logging::LogLevel::Info, true});
 
     boost::system::error_code ec;
@@ -291,10 +306,11 @@ namespace WorkQStream
     }
 
     // Remove from PEL
-    co_await xack(stream, id, conn);
+    co_await xack(group, stream, id, conn);
   }
 
   asio::awaitable<void> Recovery::recover_pending_with_conn(
+      std::string group,
       std::string stream,
       std::shared_ptr<redis::connection> conn)
   {
@@ -305,12 +321,12 @@ namespace WorkQStream
 
     // 1. Get up to 10 pending messages
     mt_logging::logger().log(
-        {fmt::format("XPENDING data            [STREAM {}      WORKER GROUP {}]", stream, WORKER_GROUP),
+        {fmt::format("XPENDING data            [STREAM {}      WORKER GROUP {}]", stream, group),
          mt_logging::LogLevel::Info,
          true});
 
     redis::request req;
-    req.push("XPENDING", stream, std::string(WORKER_GROUP), "-", "+", "10");
+    req.push("XPENDING", stream, std::string(group), "-", "+", "10");
 
     redis::generic_response resp;
     boost::system::error_code ec;
@@ -323,7 +339,7 @@ namespace WorkQStream
       mt_logging::logger().log(
           {fmt::format("XPENDING command fail    [STREAM {}      WORKER GROUP {}] {} resp error = {}",
                        stream,
-                       WORKER_GROUP,
+                       group,
                        ec.message(),
                        resp.error().diagnostic),
            mt_logging::LogLevel::Info,
@@ -334,7 +350,7 @@ namespace WorkQStream
     if (ec)
     {
       mt_logging::logger().log(
-          {fmt::format("XPENDING fail            [STREAM {}      WORKER GROUP {}] {}", stream, WORKER_GROUP, ec.message()),
+          {fmt::format("XPENDING fail            [STREAM {}      WORKER GROUP {}] {}", stream, group, ec.message()),
            mt_logging::LogLevel::Error,
            true});
       co_return;
@@ -356,7 +372,7 @@ namespace WorkQStream
       {
         // 2. Claim the message
         redis::request claim;
-        claim.push("XCLAIM", stream, WORKER_GROUP, m_worker_id, "0", p.id);
+        claim.push("XCLAIM", stream, group, m_worker_id, "0", p.id);
 
         redis::generic_response claim_resp;
         co_await conn->async_exec(claim, claim_resp, asio::use_awaitable);
@@ -387,7 +403,7 @@ namespace WorkQStream
                true});
 
           // Send to DLQ and XACK
-          co_await send_to_dlq(stream, item.id, convert_fields(item), conn);
+          co_await send_to_dlq(group, stream, item.id, convert_fields(item), conn);
         }
 
         continue;
@@ -414,6 +430,7 @@ namespace WorkQStream
   }
 
   asio::awaitable<void> Recovery::trim_stream_with_conn(
+      std::string group,
       std::string stream,
       std::shared_ptr<redis::connection> conn)
   {
@@ -425,7 +442,7 @@ namespace WorkQStream
 
     redis::request req;
     mt_logging::logger().log(
-        {fmt::format("XTRIM data               [STREAM {}      WORKER GROUP {}]", stream, WORKER_GROUP),
+        {fmt::format("XTRIM data               [STREAM {}      WORKER GROUP {}]", stream, group),
          mt_logging::LogLevel::Info,
          true});
 
@@ -438,7 +455,7 @@ namespace WorkQStream
     if (ec)
     {
       mt_logging::logger().log(
-          {fmt::format("XTRIM failed             [STREAM {}      WORKER GROUP {}] {}", stream, WORKER_GROUP, ec.message()),
+          {fmt::format("XTRIM failed             [STREAM {}      WORKER GROUP {}] {}", stream, group, ec.message()),
            mt_logging::LogLevel::Error,
            true});
     }

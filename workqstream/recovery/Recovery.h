@@ -52,7 +52,8 @@ namespace WorkQStream
     asio::steady_timer shutdown_timer;
     std::string m_worker_id;
     GroupConfigMap m_group_config{};
-    std::unordered_set<std::string> m_valid_streams{};
+    // std::unordered_set<std::string> m_valid_streams{};
+    std::unordered_set<std::string> m_groups{};
 
   public:
     /// Constructor
@@ -76,16 +77,19 @@ namespace WorkQStream
     asio::awaitable<void> run_recovery_mode(std::shared_ptr<redis::connection> conn);
     asio::awaitable<void> co_main();
 
-    asio::awaitable<void> xack(std::string_view stream, std::string_view id,
+    asio::awaitable<void> xack(std::string_view group, std::string_view stream, std::string_view id,
                                std::shared_ptr<redis::connection> conn);
-    asio::awaitable<void> send_to_dlq(std::string_view stream, std::string_view id,
+    asio::awaitable<void> send_to_dlq(std::string_view group,
+                                      std::string_view stream, std::string_view id,
                                       const std::unordered_map<std::string, std::string> &fields,
                                       std::shared_ptr<redis::connection> conn);
 
     asio::awaitable<void> recover_pending_with_conn(
+        std::string group,
         std::string stream,
         std::shared_ptr<redis::connection> conn);
     asio::awaitable<void> trim_stream_with_conn(
+        std::string group,
         std::string stream,
         std::shared_ptr<redis::connection> conn);
   };
